@@ -8,18 +8,32 @@ case "${1:-}" in
 esac
 
 test -x /usr/bin/bwrap || { echo "Hosted runner is missing /usr/bin/bwrap"; exit 1; }
-temp=$(mktemp -d "$RUNNER_TEMP/build.XXXXXXXX")
+# Stage in a private directory below a searchable system parent. The host
+# root mapped into the sandbox cannot traverse runner-owned mode-0700 paths.
+temp=$(mktemp -d /tmp/biteinsight-build.XXXXXXXX)
 trap 'sudo rm -rf -- "$temp"' EXIT
-mkdir "$temp/source"
+mkdir -m 0755 "$temp/source" "$temp/control"
+install -m 0644 tools/{build,data_policy}.py "$temp/control/"
+install -m 0755 "$(command -v node)" "$temp/node"
 # In the new user namespace bwrap maps its caller (host root via sudo)
 # to UID/GID 65534. Only this private output directory is writable.
 sudo install -d -m 0755 -o root -g root "$temp/out"
-nodeexe=$(realpath "$(command -v node)")
+
+if [[ $mode == build ]]; then
+  # Compare immutable objects before materializing any private path.
+  python3 -I tools/data_policy.py --repo "$SOURCE_CHECKOUT" --candidate "$SOURCE_SHA" \
+    --previous "$PREVIOUS_SOURCE_SHA" --tree "$SOURCE_TREE"
+  git -C "$SOURCE_CHECKOUT" archive "$SOURCE_SHA" | tar -x -C "$temp/source"
+  chmod -R a+rX "$temp/source"
+fi
+# Transfer the 0700 directory to bwrap's host identity before it resolves
+# bind sources. The sandbox itself sees only the explicit mounts below.
+sudo chown root:root "$temp"
 sandbox=(sudo /usr/bin/bwrap --unshare-all --unshare-user --new-session --die-with-parent --clearenv
   --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64
-  --ro-bind "$nodeexe" /runtime/node --setenv PATH /runtime:/usr/bin --setenv LANG C.UTF-8
+  --ro-bind "$temp/node" /runtime/node --setenv PATH /runtime:/usr/bin --setenv LANG C.UTF-8
   --setenv PYTHONDONTWRITEBYTECODE 1 --ro-bind "$temp/source" /source
-  --ro-bind "$PWD/tools" /control --bind "$temp/out" /out --perms 1777 --tmpfs /tmp
+  --ro-bind "$temp/control" /control --bind "$temp/out" /out --perms 1777 --tmpfs /tmp
   --dir /dev --dev-bind /dev/null /dev/null --dev-bind /dev/urandom /dev/urandom --proc /proc
   --chdir /tmp --uid 65534 --gid 65534 --cap-drop ALL)
 
@@ -37,18 +51,13 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
 Path("/out/probe").write_text("ok")
 subprocess.run(["node", "--version"], check=True)
 '
-  test "$(cat "$temp/out/probe")" = ok
+  test "$(sudo cat "$temp/out/probe")" = ok
   exit
 fi
 
-# Compare immutable objects before materializing any private path.
-python3 -I tools/data_policy.py --repo "$SOURCE_CHECKOUT" --candidate "$SOURCE_SHA" \
-  --previous "$PREVIOUS_SOURCE_SHA" --tree "$SOURCE_TREE"
-git -C "$SOURCE_CHECKOUT" archive "$SOURCE_SHA" | tar -x -C "$temp/source"
-chmod -R a+rX "$temp/source"
 "${sandbox[@]}" /usr/bin/python3 -I /control/build.py --source /source --source-tree "$SOURCE_TREE" \
   --output /out/site --mode "$AD_STAGE" > /dev/null 2>&1 || { echo "Isolated build or validation failed"; exit 1; }
 # No private-source programs run after the sandbox exits.
-test -d "$temp/out/site"
-test ! -L "$temp/out/site"
+sudo test -d "$temp/out/site"
+sudo test ! -L "$temp/out/site"
 sudo mv "$temp/out/site" "$RUNNER_TEMP/validated-pages"
