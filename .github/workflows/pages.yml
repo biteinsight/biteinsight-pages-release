@@ -35,6 +35,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PAGES_REPOSITORY_ID: ${{ vars.PAGES_REPOSITORY_ID }}
           PAGES_CONTROLLER_SHA: ${{ vars.PAGES_CONTROLLER_SHA }}
+      - name: Install the Ubuntu build sandbox
+        run: bash tools/install-build-sandbox.sh
       - name: Exercise trusted boundary with public fixtures
         run: |
           python3 -m unittest discover -s tools -p 'test_*.py'
@@ -67,6 +69,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Install the Ubuntu build sandbox
+        run: bash tools/install-build-sandbox.sh
       - name: Recheck request and fetch private Git objects
         run: python3 -I tools/release.py fetch
         env:
