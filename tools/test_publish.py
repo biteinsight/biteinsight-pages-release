@@ -1,0 +1,226 @@
+from email.message import Message
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+from xml.etree import ElementTree
+from unittest.mock import call, patch
+
+import publish
+
+
+class PagesBoundaryTests(unittest.TestCase):
+    expected_id = "71962436-9bc1-4e71-bb13-e6f4408e0b23"
+    other_id = "71962436-9bc1-4e71-bb13-e6f4408e0b24"
+    source_sha = "a" * 40
+    digest = "e" * 64
+    receipt = publish.RECEIPT_PREFIX + digest
+    old_receipt = publish.RECEIPT_PREFIX + "f" * 64
+
+    def arguments(self, expected):
+        return SimpleNamespace(source_sha=self.source_sha, previous_source_sha=self.source_sha,
+                               expected_deployment=expected, verify_only=False,
+                               directory=Path("unused"), wrangler=Path(__file__), ad_stage="ad-free")
+
+    def test_noncanonical_predecessors_stop_before_provider_access(self):
+        with patch.object(publish, "Pages") as provider:
+            for expected in ("bootstrap", "commit:" + self.source_sha, self.expected_id[:8],
+                             self.expected_id.upper(), "https://71962436.biteinsight-menus.pages.dev"):
+                with self.subTest(expected=expected), self.assertRaisesRegex(publish.Stop, "full canonical"):
+                    publish.publish(self.arguments(expected))
+            provider.assert_not_called()
+
+    def production_fixture(self, active_id, message):
+        pages = self.enterContext(patch.object(publish, "Pages")).return_value
+        deployment = {"id": active_id, "deployment_trigger": {"metadata": {
+            "commit_hash": self.source_sha, "commit_message": message}}}
+        pages.active.return_value = ("main", deployment)
+        self.enterContext(patch.object(publish, "freeze", return_value=({}, self.digest, [])))
+        self.enterContext(patch.object(publish, "publication_routes", return_value=(publish.MenuProbe("menu", "/restaurant/test/", "/restaurant/test/", 200), [])))
+        verify = self.enterContext(patch.object(publish, "verify_public"))
+        upload = self.enterContext(patch.object(publish.subprocess, "run"))
+        return pages, verify, upload
+
+    def test_other_deployment_from_same_source_is_rejected(self):
+        for message in (self.old_receipt, self.receipt):
+            with self.subTest(message=message):
+                pages, verify, upload = self.production_fixture(self.other_id, message)
+                with self.assertRaisesRegex(publish.Stop, "predecessor differs"):
+                    publish.publish(self.arguments(self.expected_id))
+                pages.get.assert_not_called()
+                verify.assert_not_called()
+                upload.assert_not_called()
+
+    def test_exact_active_target_verifies_without_upload(self):
+        _, verify, upload = self.production_fixture(self.expected_id, self.receipt)
+        publish.publish(self.arguments(self.expected_id))
+        verify.assert_called_once()
+        upload.assert_not_called()
+
+    def test_predecessor_changes_immediately_before_upload(self):
+        pages, _, upload = self.production_fixture(self.expected_id, self.old_receipt)
+        branch, old = pages.active.return_value
+        pages.active.side_effect = [(branch, old), (branch, {**old, "id": self.other_id})]
+        pages.get.return_value = []
+        with self.assertRaisesRegex(publish.Stop, "changed during preflight"):
+            publish.publish(self.arguments(self.expected_id))
+        upload.assert_not_called()
+
+    def test_exact_predecessor_allows_one_upload(self):
+        pages, verify, upload = self.production_fixture(self.expected_id, self.old_receipt)
+        args = self.arguments(self.expected_id)
+        args.previous_source_sha = "b" * 40
+        branch, old = pages.active.return_value
+        old["deployment_trigger"]["metadata"]["commit_hash"] = args.previous_source_sha
+        new = {"id": self.other_id, "deployment_trigger": {"metadata": {
+            "commit_hash": self.source_sha, "commit_message": self.receipt}}}
+        pages.get.return_value = []
+        pages.active.side_effect = [(branch, old), (branch, old), (branch, new), (branch, new)]
+        upload.return_value.returncode = 0
+        publish.publish(args)
+        upload.assert_called_once()
+        verify.assert_called_once()
+
+    def test_previous_source_checked_even_when_target_is_already_active(self):
+        _, verify, upload = self.production_fixture(self.expected_id, self.receipt)
+        args = self.arguments(self.expected_id)
+        args.previous_source_sha = "b" * 40
+        with self.assertRaisesRegex(publish.Stop, "previous private source"):
+            publish.publish(args)
+        verify.assert_not_called()
+        upload.assert_not_called()
+
+    def test_bootstrap_can_only_bind_one_legacy_deployment_to_the_accepted_source(self):
+        legacy = {"id": self.expected_id}
+        with patch.dict("os.environ", INITIAL_ACTIVE_ID=self.expected_id):
+            publish.check_previous_source(legacy, publish.INITIAL_SOURCE)
+            for wrong_deployment, wrong_source in (
+                    ({"id": self.other_id}, publish.INITIAL_SOURCE),
+                    (legacy, "b" * 40)):
+                with self.assertRaisesRegex(publish.Stop, "baseline"):
+                    publish.check_previous_source(wrong_deployment, wrong_source)
+            legacy["deployment_trigger"] = {"metadata": {"commit_hash": self.source_sha}}
+            for msg in (self.receipt, publish.RECEIPT_PREFIX.rstrip(), publish.RECEIPT_PREFIX + "incomplete"):
+                legacy["deployment_trigger"]["metadata"]["commit_message"] = msg
+                with self.assertRaisesRegex(publish.Stop, "previous private source"):
+                    publish.check_previous_source(legacy, publish.INITIAL_SOURCE)
+
+    def test_verify_only_checks_provider_and_public_host_without_upload(self):
+        pages, _, upload = self.production_fixture(self.expected_id, self.old_receipt)
+        pages.get.return_value = []
+        args = self.arguments(self.expected_id)
+        args.verify_only = True
+        with patch.object(publish, "read") as read:
+            publish.publish(args)
+            read.assert_called_once_with(publish.ORIGIN + "/restaurant/test/", status=200)
+        self.assertEqual(pages.active.call_count, 2)
+        upload.assert_not_called()
+
+    def test_rerun_never_retries_a_write(self):
+        pages, _, upload = self.production_fixture(self.expected_id, self.old_receipt)
+        with patch.dict("os.environ", GITHUB_RUN_ATTEMPT="2"), self.assertRaisesRegex(
+                publish.Stop, "reconciliation only"):
+            publish.publish(self.arguments(self.expected_id))
+        pages.get.assert_not_called()
+        upload.assert_not_called()
+
+    def test_no_active_project_or_wider_domain(self):
+        pages=publish.Pages("1"*32, "fixture")
+        with patch.object(pages, "get", return_value={"name":publish.PROJECT, "subdomain":publish.PROJECT+".pages.dev",
+                                                    "domains":[publish.HOST,"other.invalid"]}):
+            with self.assertRaises(publish.Stop): pages.active()
+
+    def test_edge_privacy_guard(self):
+        def reply(url, headers, status):
+            h=Message()
+            h["Cache-Control"]="private, no-store"
+            h["Content-Security-Policy"]="object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+            if headers: h["Content-Security-Policy"]="script-src 'none'; frame-src 'none'; connect-src 'none'"
+            return h,b""
+        with patch.object(publish,"read",side_effect=reply):
+            publish.policy_check("https://example.invalid/", "live")
+            with self.assertRaises(publish.Stop): publish.policy_check("https://example.invalid/", "scoped")
+
+    def sitemap(self, *routes):
+        root = ElementTree.Element("urlset", xmlns="http://www.sitemaps.org/schemas/sitemap/0.9")
+        for route in ("/", *routes):
+            url = ElementTree.SubElement(root, "url")
+            ElementTree.SubElement(url, "loc").text = publish.ORIGIN + route
+        return ElementTree.tostring(root)
+
+    def test_prior_sitemap_uses_only_canonical_menu_routes(self):
+        unicode_route = "/restaurant/caf%C3%A9/"
+        with patch.object(publish, "read", return_value=({}, self.sitemap(unicode_route))):
+            self.assertEqual(publish.live_menu_routes(), {unicode_route})
+        for bad in (".example.org/restaurant/other/", "/restaurant/%2Faccount/",
+                    "/restaurant/test/?goto=elsewhere", "/restaurant/%74est/",
+                    "/restaurant/thai-and-i-bunnell-fl/", "/restaurant/ok/../cart/"):
+            with self.subTest(route=bad), patch.object(
+                    publish, "read", return_value=({}, self.sitemap(bad))) as request:
+                with self.assertRaises(publish.Stop):
+                    publish.live_menu_routes()
+                request.assert_called_once_with(publish.ORIGIN + "/sitemap.xml")
+
+    def test_new_menu_and_last_withdrawal_need_no_shared_menu(self):
+        old = "/restaurant/old/"
+        new = "restaurant/new/index.html"
+        with patch.object(publish, "read", return_value=({}, self.sitemap(old))):
+            self.assertEqual(publish.publication_routes({new: "hash"}, [new]),
+                             (publish.MenuProbe(new, "/restaurant/new/", old, 200), [old]))
+            self.assertEqual(publish.publication_routes({}, []), (None, [old]))
+        with patch.object(publish, "read", return_value=({}, self.sitemap())):
+            self.assertEqual(publish.publication_routes({new: "hash"}, [new]),
+                             (publish.MenuProbe(new, "/restaurant/new/", "/restaurant/new/", 404), []))
+
+    def test_withdrawn_public_menu_must_return_the_exact_error_page(self):
+        files = {key: hashlib.sha256(key.encode()).hexdigest() for key in
+                 ("index.html", "ads.txt", "sitemap.xml", "404.html")}
+        removed = ["/restaurant/gone-a/", "/restaurant/gone-b/"]
+        bad_response = False
+        def reply(url, status):
+            route = url.removeprefix(publish.ORIGIN)
+            if route in removed or route == "/biteinsight-release-check-missing":
+                self.assertEqual(status, 404)
+                return {}, b"stale body" if bad_response and route in removed else b"404.html"
+            self.assertEqual(status, 200)
+            return {}, (route.lstrip("/") or "index.html").encode()
+        with patch.object(publish, "read", side_effect=reply) as requests, patch.object(publish, "policy_check") as ads:
+            publish.verify_public(files, None, "live", removed, False)
+            ads.assert_not_called()
+            for route in removed:
+                self.assertIn(call(publish.ORIGIN + route, status=404), requests.call_args_list)
+            bad_response = True
+            with self.assertRaisesRegex(publish.Stop, "differs"):
+                publish.verify_public(files, None, "live", removed, False)
+
+    def test_missing_new_ad_route_must_pass_edge_checks_before_upload(self):
+        _, _, upload = self.production_fixture(self.expected_id, self.old_receipt)
+        args = self.arguments(self.expected_id)
+        args.ad_stage = "live"
+        new = "restaurant/new/index.html"
+        with patch.object(publish, "freeze", return_value=({new: "hash"}, self.digest, [new])), patch.object(
+                publish, "publication_routes", return_value=(publish.MenuProbe(new, "/restaurant/new/", "/restaurant/new/", 404), [])), patch.object(
+                publish, "policy_check", side_effect=publish.Stop("missing privacy rule")) as policy:
+            with self.assertRaisesRegex(publish.Stop, "missing privacy"):
+                publish.publish(args)
+            policy.assert_called_once_with(publish.ORIGIN + "/restaurant/new/", "live", status=404)
+            upload.assert_not_called()
+
+    def test_zero_eligible_menus_are_valid_public_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "public"
+            source.mkdir()
+            for name in ("index.html", "404.html", "_headers", "sitemap.xml", "robots.txt", "ads.txt"):
+                (source / name).write_text("public")
+            _, _, eligible = publish.freeze(source, root / "upload", "live")
+            self.assertEqual(eligible, [])
+
+    def test_worker_asset_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/"public"
+            source.mkdir()
+            (source/"_worker.js").write_text("")
+            with self.assertRaises(publish.Stop): publish.freeze(source, root/"upload", "ad-free")
