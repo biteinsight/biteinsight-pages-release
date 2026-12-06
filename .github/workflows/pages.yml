@@ -1,0 +1,108 @@
+name: Standalone menu release
+on:
+  issues:
+    types: [opened]
+permissions: {}
+jobs:
+  gate:
+    name: Validate data release request
+    if: >-
+      github.event_name == 'issues' && github.event.action == 'opened' &&
+      github.event.issue.title == 'Release menu data' &&
+      github.actor_id == '283505090' && github.event.sender.id == 283505090 &&
+      github.event.issue.user.id == 283505090 && github.run_attempt == '1' &&
+      github.repository == 'biteinsight/biteinsight-pages-release' &&
+      github.repository_id == vars.PAGES_REPOSITORY_ID && github.ref == 'refs/heads/main' &&
+      github.ref_protected && github.sha == vars.PAGES_CONTROLLER_SHA && vars.PAGES_COST_VERIFIED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      source_sha: ${{ steps.request.outputs.source_sha }}
+      source_tree: ${{ steps.request.outputs.source_tree }}
+      previous_source_sha: ${{ steps.request.outputs.previous_source_sha }}
+      expected_deployment: ${{ steps.request.outputs.expected_deployment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate original request and locked controller
+        id: request
+        run: python3 -I tools/release.py authorize
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_REPOSITORY_ID: ${{ vars.PAGES_REPOSITORY_ID }}
+          PAGES_CONTROLLER_SHA: ${{ vars.PAGES_CONTROLLER_SHA }}
+      - name: Exercise trusted boundary with public fixtures
+        run: |
+          python3 -m unittest discover -s tools -p 'test_*.py'
+          bash -n tools/build-isolated.sh
+
+  release:
+    name: Build and verify menu release
+    needs: gate
+    if: >-
+      needs.gate.result == 'success' && vars.PAGES_COST_VERIFIED == 'true' &&
+      vars.PAGES_RELEASES_ARMED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    concurrency:
+      group: biteinsight-menus-production
+      cancel-in-progress: false
+    environment: menus-production
+    permissions:
+      contents: read
+      issues: read
+    env:
+      PAGES_REPOSITORY_ID: ${{ vars.PAGES_REPOSITORY_ID }}
+      PAGES_CONTROLLER_SHA: ${{ vars.PAGES_CONTROLLER_SHA }}
+      AD_STAGE: ${{ vars.AUTHORIZED_AD_STAGE }}
+      SOURCE_CHECKOUT: ${{ github.workspace }}/private-source
+      SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+      SOURCE_TREE: ${{ needs.gate.outputs.source_tree }}
+      PREVIOUS_SOURCE_SHA: ${{ needs.gate.outputs.previous_source_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Recheck request and fetch private Git objects
+        run: python3 -I tools/release.py fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MENU_SOURCE_READ: ${{ secrets.MENU_SOURCE_READ }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - name: Check source scope, build and validate
+        run: |
+          bash tools/build-isolated.sh
+          rm -rf private-source
+      - name: Install locked publisher
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node_modules/.bin/wrangler --version
+        env:
+          WRANGLER_SEND_METRICS: "false"
+      - name: Confirm controller and original request are current
+        run: python3 -I tools/release.py authorize
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Check live predecessor, then verify or publish
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_WRITES_ARMED: ${{ vars.PAGES_WRITES_ARMED }}
+          INITIAL_ACTIVE_ID: ${{ vars.INITIAL_ACTIVE_ID }}
+          EXPECTED_DEPLOYMENT: ${{ needs.gate.outputs.expected_deployment }}
+        run: |
+          case "$PAGES_WRITES_ARMED" in
+            false) mode=(--verify-only) ;;
+            true)  mode=() ;;
+            *) echo 'Set the protected write switch explicitly'; exit 1 ;;
+          esac
+          python3 -I tools/publish.py --directory "$RUNNER_TEMP/validated-pages" \
+            --source-sha "$SOURCE_SHA" --previous-source-sha "$PREVIOUS_SOURCE_SHA" \
+            --expected-deployment "$EXPECTED_DEPLOYMENT" --ad-stage "$AD_STAGE" \
+            --wrangler "$PWD/node_modules/.bin/wrangler" "${mode[@]}"
