@@ -38,7 +38,7 @@ jobs:
       - name: Exercise trusted boundary with public fixtures
         run: |
           python3 -m unittest discover -s tools -p 'test_*.py'
-          bash -n tools/build-isolated.sh
+          bash tools/build-isolated.sh --probe
 
   release:
     name: Build and verify menu release
