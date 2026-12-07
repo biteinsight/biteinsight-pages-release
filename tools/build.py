@@ -14,8 +14,10 @@ from xml.etree import ElementTree
 
 ORIGIN = "https://menus.biteinsight.com"
 THAI = "https://biteinsight.com/restaurant/thai-and-i-bunnell-fl"
-BOOTSTRAP_TREE = "77384b241f7d57da139e940b3e32cddc18a774f7"
+BOOTSTRAP_TREE = "cd352b0bbe8bb8bae4460ca5588775e5fab74a45"
 ADSENSE_TAG = "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9299472388754222"
+SLOTS = {"sidebar": "9034039336", "early": "6407875991",
+         "middle": "1451449826", "late": "5094794327"}
 FILE_LIMIT = 20_000
 BYTE_LIMIT = 25 * 1024 * 1024
 # These are the public top-level routes and assets in the reviewed standalone build.
@@ -75,12 +77,15 @@ class AdMarkup(HTMLParser):
             self.google_tags += 1
         if "data-placement" in attrs:
             self.placements.append(attrs["data-placement"])
+            if attrs["data-placement"] == "sidebar":
+                require(attrs.get("data-mobile-slot") == SLOTS["early"], "Unexpected mobile lead unit")
         if "data-privacy-settings" in attrs:
             self.privacy_controls += 1
         if tag == "meta" and attrs.get("name") == "robots":
             self.robots.append(attrs.get("content", ""))
         if tag == "ins" and "adsbygoogle" in attrs.get("class", "").split():
-            require(attrs.get("data-ad-slot") == "2840175810"
+            require(self.placements and self.placements[-1] in SLOTS
+                    and attrs.get("data-ad-slot") == SLOTS[self.placements[-1]]
                     and attrs.get("data-ad-client") == "ca-pub-9299472388754222"
                     and attrs.get("data-ad-format") == "auto"
                     and attrs.get("data-full-width-responsive") == "true", "Unexpected manual unit")
@@ -142,7 +147,7 @@ def check_output(source, output, menus, mode):
             dish_count += len(dishes)
             if mode != "ad-free":
                 info, breaks = ad_placements(menu["sections"])
-                wanted = (["restaurant-info"] if info else []) + ["category-break"] * len(breaks)
+                wanted = (["sidebar"] if info else []) + list(breaks.values())
         elif name == "index.html":
             require(page.canonical == ORIGIN + "/" and not ads.robots, "Invalid directory canonical/indexing")
             directory_menus = [url for tag, url in page.links if tag == "a" and url.startswith("/restaurant/")]
