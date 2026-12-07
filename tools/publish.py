@@ -38,6 +38,8 @@ class NoRedirect(HTTPRedirectHandler):
 def read(url, *, headers=None, status=200, limit=MAX_FILE):
     """Never forward credentials, follow redirects, or print provider error bodies."""
     req = Request(url, headers={"Accept-Encoding": "identity", **(headers or {})})
+    if url.startswith(ORIGIN + "/"):
+        req.add_header("User-Agent", "BiteInsight-Release-Check/1.0 (+https://menus.biteinsight.com/)")
     try:
         try:
             response = build_opener(NoRedirect).open(req, timeout=20)
