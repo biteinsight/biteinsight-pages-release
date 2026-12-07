@@ -18,6 +18,37 @@ class PagesBoundaryTests(unittest.TestCase):
     receipt = publish.RECEIPT_PREFIX + digest
     old_receipt = publish.RECEIPT_PREFIX + "f" * 64
 
+    def test_public_verification_identifies_itself_and_preserves_opt_out_headers(self):
+        flags = {"Sec-GPC": "1", "X-BiteInsight-Ads-Off": "1", "Cookie": "__gpi_opt_out=1"}
+        with patch.object(publish, "build_opener") as opener:
+            response = opener.return_value.open.return_value
+            response.status = 404
+            response.read.return_value = b"missing"
+            _, body = publish.read(publish.ORIGIN + "/restaurant/withdrawn/", headers=flags, status=404)
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(request.get_method(), "GET")
+            self.assertEqual(dict(request.header_items()), {
+                "User-agent": "BiteInsight-Release-Check/1.0 (+https://menus.biteinsight.com/)",
+                "Accept-encoding": "identity", "Sec-gpc": "1", "X-biteinsight-ads-off": "1",
+                "Cookie": "__gpi_opt_out=1",
+            })
+            self.assertEqual(body, b"missing")
+            response.status = 403
+            with self.assertRaisesRegex(publish.Stop, "HTTP 403"):
+                publish.read(publish.ORIGIN + "/sitemap.xml")
+            response.read.assert_called_once()
+            opener.assert_called_with(publish.NoRedirect)
+
+    def test_pages_api_keeps_its_existing_request_headers(self):
+        with patch.object(publish, "build_opener") as opener:
+            opener.return_value.open.return_value.status = 403
+            with self.assertRaisesRegex(publish.Stop, "HTTP 403"):
+                publish.Pages("a" * 32, "fixture").get()
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(dict(request.header_items()), {
+                "Authorization": "Bearer fixture", "Accept-encoding": "identity",
+            })
+
     def arguments(self, expected):
         return SimpleNamespace(source_sha=self.source_sha, previous_source_sha=self.source_sha,
                                expected_deployment=expected, verify_only=False,
