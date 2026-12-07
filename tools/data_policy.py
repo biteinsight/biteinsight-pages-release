@@ -12,9 +12,9 @@ import sys
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
-PREVIOUS_RENDERER = "15bd2dd03976e1c643694120a3f90ce2c7769635"
-RENDERER_COMMIT = "a3e950081f030e79e507652365e30c0a8ecb4fc8"
-RENDERER_TREE = "77384b241f7d57da139e940b3e32cddc18a774f7"
+PREVIOUS_RENDERER = "a3e950081f030e79e507652365e30c0a8ecb4fc8"
+RENDERER_COMMIT = "1c2313dfc5b937a9a7274d0659d3a937ad64cf9d"
+RENDERER_TREE = "cd352b0bbe8bb8bae4460ca5588775e5fab74a45"
 SHA = r"[0-9a-f]{40}"
 SLUG = r"[^\W_]+(?:-[^\W_]+)*"
 THAI = "thai-and-i-bunnell-fl"

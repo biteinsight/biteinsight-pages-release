@@ -179,7 +179,7 @@ def freeze(source, site, stage):
         if key.endswith(".html"):
             ad_page = b'src="/assets/menu-ads.js"' in data
             google_tags = data.count(b'src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9299472388754222"')
-            if google_tags != int(ad_page) or ad_page != (b'data-ad-slot="2840175810"' in data):
+            if google_tags != int(ad_page) or ad_page != (b'data-ad-slot="9034039336"' in data):
                 raise Stop("Manual unit and menu loader disagree")
             if ad_page and (stage == "ad-free" or not key.startswith("restaurant/")):
                 raise Stop("Advertising output conflicts with the authorized stage")
