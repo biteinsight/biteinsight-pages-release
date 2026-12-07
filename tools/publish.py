@@ -47,7 +47,16 @@ def read(url, *, headers=None, status=200, limit=MAX_FILE):
             response = exc
         with response:
             if response.status != status:
-                raise Stop(f"Read returned HTTP {response.status} (expected {status})")
+                # Only fixed operation names are safe in this public workflow log.
+                if url == ORIGIN + "/sitemap.xml":
+                    operation = "Public sitemap"
+                elif url.startswith(ORIGIN + "/"):
+                    operation = "Public website"
+                elif "/deployments?" in url:
+                    operation = "Pages deployment history"
+                else:
+                    operation = "Pages project"
+                raise Stop(f"{operation} returned HTTP {response.status} (expected {status})")
             body = response.read(limit + 1)
             if len(body) > limit:
                 raise Stop("Read exceeded the expected size bound")
@@ -86,6 +95,26 @@ class Pages:
                 current.get("latest_stage", {}).get("status") != "success"):
             raise Stop("Could not identify an active successful production deployment")
         return branch, current
+
+
+def recent_production_deployments(pages):
+    """Check the same 100-record window in small Pages API requests."""
+    page_size = 10
+    seen = set()
+    for page in range(1, 100 // page_size + 1):
+        batch = pages.get(f"/deployments?env=production&per_page={page_size}&page={page}")
+        if not isinstance(batch, list) or len(batch) > page_size:
+            raise Stop("Unrecognized deployment history page")
+        for deployment in batch:
+            deployment_id = deployment.get("id") if isinstance(deployment, dict) else None
+            if not isinstance(deployment_id, str) or not re.fullmatch(UUID, deployment_id):
+                raise Stop("Deployment history contains an invalid ID")
+            if deployment_id in seen:
+                raise Stop("Deployment history changed or repeated during pagination")
+            seen.add(deployment_id)
+            yield deployment
+        if len(batch) < page_size:
+            return
 
 
 def metadata(deployment):
@@ -281,8 +310,7 @@ def publish(args):
         if not args.verify_only and os.environ.get("GITHUB_RUN_ATTEMPT", "1") != "1":
             raise Stop("Rerun is reconciliation only; canonical deployment differs from requested release")
 
-        history = pages.get("/deployments?env=production&per_page=100&page=1")
-        for dep in history:
+        for dep in recent_production_deployments(pages):
             if dep.get("environment") != "production":
                 continue
             if is_target(dep):
