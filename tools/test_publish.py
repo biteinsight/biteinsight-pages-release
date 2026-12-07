@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import tempfile
 import unittest
 from xml.etree import ElementTree
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 import publish
 
@@ -53,6 +53,61 @@ class PagesBoundaryTests(unittest.TestCase):
         return SimpleNamespace(source_sha=self.source_sha, previous_source_sha=self.source_sha,
                                expected_deployment=expected, verify_only=False,
                                directory=Path("unused"), wrangler=Path(__file__), ad_stage="ad-free")
+
+    def history_entry(self, number):
+        return {"id": f"00000000-0000-0000-0000-{number:012x}", "environment": "production",
+                "latest_stage": {"status": "success"}}
+
+    def test_history_keeps_the_hundred_record_window(self):
+        records = [self.history_entry(i) for i in range(100)]
+        pages = Mock()
+        pages.get.side_effect = [records[i:i + 10] for i in range(0, 100, 10)]
+        self.assertEqual(list(publish.recent_production_deployments(pages)), records)
+        self.assertEqual(pages.get.call_args_list, [
+            call(f"/deployments?env=production&per_page=10&page={n}") for n in range(1, 11)])
+
+    def test_second_history_page_blocks_pending_or_duplicate_publication(self):
+        for target in ("pending", "duplicate"):
+            with self.subTest(target=target):
+                pages, _, upload = self.production_fixture(self.expected_id, self.old_receipt)
+                last = self.history_entry(10)
+                if target == "pending":
+                    last["latest_stage"]["status"] = "queued"
+                    error = "pending"
+                else:
+                    last["deployment_trigger"] = {"metadata": {
+                        "commit_hash": self.source_sha, "commit_message": self.receipt}}
+                    error = "already has a deployment record"
+                pages.get.side_effect = [[self.history_entry(i) for i in range(10)], [last]]
+                with self.assertRaisesRegex(publish.Stop, error):
+                    publish.publish(self.arguments(self.expected_id))
+                upload.assert_not_called()
+
+    def test_history_stops_on_short_page_and_rejects_unusable_pages(self):
+        batch = [self.history_entry(i) for i in range(10)]
+        pages = Mock()
+        pages.get.side_effect = [batch, [self.history_entry(10)]]
+        self.assertEqual(len(list(publish.recent_production_deployments(pages))), 11)
+        for bad in (batch[:1], {}, [None], [{"id": "invalid"}], batch + batch[:1]):
+            with self.subTest(bad=bad):
+                pages.get.side_effect = [batch, bad]
+                with self.assertRaises(publish.Stop):
+                    list(publish.recent_production_deployments(pages))
+
+    def test_failed_reads_identify_only_the_operation(self):
+        pages = publish.Pages("a" * 32, "fixture")
+        with patch.object(publish, "build_opener") as opener:
+            response = opener.return_value.open.return_value
+            response.status = 400
+            for url, operation in (
+                    (pages.url, "Pages project"),
+                    (pages.url + "/deployments?env=production&per_page=10&page=1", "Pages deployment history"),
+                    (publish.ORIGIN + "/sitemap.xml", "Public sitemap"),
+                    (publish.ORIGIN + "/restaurant/fixture/", "Public website")):
+                with self.subTest(operation=operation), self.assertRaises(publish.Stop) as stopped:
+                    publish.read(url)
+                self.assertEqual(str(stopped.exception), f"{operation} returned HTTP 400 (expected 200)")
+            response.read.assert_not_called()
 
     def test_noncanonical_predecessors_stop_before_provider_access(self):
         with patch.object(publish, "Pages") as provider:
