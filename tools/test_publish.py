@@ -262,6 +262,9 @@ class PagesBoundaryTests(unittest.TestCase):
     def test_withdrawn_public_menu_must_return_the_exact_error_page(self):
         files = {key: hashlib.sha256(key.encode()).hexdigest() for key in
                  ("index.html", "ads.txt", "sitemap.xml", "404.html")}
+        site = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for key in files:
+            (site / key).write_bytes(key.encode())
         removed = ["/restaurant/gone-a/", "/restaurant/gone-b/"]
         bad_response = False
         def reply(url, status):
@@ -272,13 +275,29 @@ class PagesBoundaryTests(unittest.TestCase):
             self.assertEqual(status, 200)
             return {}, (route.lstrip("/") or "index.html").encode()
         with patch.object(publish, "read", side_effect=reply) as requests, patch.object(publish, "policy_check") as ads:
-            publish.verify_public(files, None, "live", removed, False)
+            publish.verify_public(site, files, None, "live", removed, False)
             ads.assert_not_called()
             for route in removed:
                 self.assertIn(call(publish.ORIGIN + route, status=404), requests.call_args_list)
             bad_response = True
             with self.assertRaisesRegex(publish.Stop, "differs"):
-                publish.verify_public(files, None, "live", removed, False)
+                publish.verify_public(site, files, None, "live", removed, False)
+
+    def test_mismatch_reports_evidence_without_logging_response_data(self):
+        expected = b"12345"
+        inserted = b"confidential-value /cdn-cgi/challenge-platform/"
+        body = expected[:3] + inserted + expected[3:]
+        msg = publish.describe_mismatch("index.html", expected, body, {})
+        for value in ("index.html differs", "first differing byte 3", "single insertion True",
+                      "markers challenge-platform", hashlib.sha256(body).hexdigest()):
+            self.assertIn(value, msg)
+        self.assertNotIn("confidential", msg)
+        msg = publish.describe_mismatch("restaurant/private-slug/index.html", expected, b"other body",
+                                        {"Content-Encoding": "private-header"})
+        for value in ("restaurant menu differs", "single insertion False", "encoding other", "markers none"):
+            self.assertIn(value, msg)
+        for value in ("private", "other body"):
+            self.assertNotIn(value, msg)
 
     def test_missing_new_ad_route_must_pass_edge_checks_before_upload(self):
         _, _, upload = self.production_fixture(self.expected_id, self.old_receipt)

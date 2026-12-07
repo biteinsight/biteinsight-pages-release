@@ -261,16 +261,41 @@ def publication_routes(files, eligible):
     return MenuProbe(key, route, preflight_path, 200 if previous else 404), removed
 
 
-def verify_public(files, probe, stage, removed, has_ads):
+def describe_mismatch(key, expected, received, headers):
+    # Log fixed labels, counts and hashes only. Neither documents nor provider
+    # header values belong in a public Actions log.
+    label = key if key in {"index.html", "sitemap.xml", "ads.txt", "404.html"} else "restaurant menu"
+    offset = next((i for i, (a, b) in enumerate(zip(expected, received)) if a != b),
+                  min(len(expected), len(received)))
+    extra = len(received) - len(expected)
+    insertion = extra > 0 and received.endswith(expected[offset:])
+    changed = received[offset:offset + extra] if insertion else received[offset:]
+    markers = [label for pattern, label in (
+        (b"/cdn-cgi/challenge-platform/", "challenge-platform"),
+        (b"static.cloudflareinsights.com/beacon", "analytics-beacon"),
+        (b"/cloudflare-static/email-decode", "email-decode"),
+        (b"rocket-loader.min.js", "rocket-loader"),
+        (b"/cdn-cgi/zaraz/", "zaraz"),
+    ) if pattern in changed]
+    encoding = headers.get("Content-Encoding", "identity").lower()
+    if encoding not in {"identity", "br", "gzip", "deflate", "zstd"}:
+        encoding = "other"
+    return (f"{label} differs from the reviewed build: first differing byte {offset}, "
+            f"expected {len(expected)} bytes sha256 {hashlib.sha256(expected).hexdigest()}, "
+            f"received {len(received)} bytes sha256 {hashlib.sha256(received).hexdigest()}, "
+            f"single insertion {insertion}, encoding {encoding}, markers {','.join(markers) or 'none'}")
+
+
+def verify_public(site, files, probe, stage, removed, has_ads):
     checks = [("index.html", "/", 200), ("sitemap.xml", "/sitemap.xml", 200),
               ("ads.txt", "/ads.txt", 200), ("404.html", "/biteinsight-release-check-missing", 404)]
     if probe:
         checks.append((probe.file, probe.path, 200))
     checks.extend(("404.html", route, 404) for route in removed)
     for key, route, status in checks:
-        _, body = read(ORIGIN + route, status=status)
+        headers, body = read(ORIGIN + route, status=status)
         if hashlib.sha256(body).hexdigest() != files[key]:
-            raise Stop("A custom-domain response differs from the reviewed build")
+            raise Stop(describe_mismatch(key, (site / key).read_bytes(), body, headers))
     if has_ads:
         policy_check(ORIGIN + probe.path, stage, after_upload=True)
 
@@ -302,7 +327,7 @@ def publish(args):
         if eligible:
             policy_check(ORIGIN + probe.preflight_path, args.ad_stage, status=probe.preflight_status)
         if is_target(previous):
-            verify_public(files, probe, args.ad_stage, removed, bool(eligible))
+            verify_public(site, files, probe, args.ad_stage, removed, bool(eligible))
             if pages.active()[1]["id"] != previous["id"]:
                 raise Stop("Production changed while verifying active content")
             print("Verified already-active deployment", previous["id"], "source:", args.source_sha)
@@ -345,7 +370,7 @@ def publish(args):
         for attempt in range(10):
             _, active = pages.active()
             if is_target(active):
-                verify_public(files, probe, args.ad_stage, removed, bool(eligible))
+                verify_public(site, files, probe, args.ad_stage, removed, bool(eligible))
                 if pages.active()[1]["id"] != active["id"]:
                     raise Stop("Production changed during post-deploy verification")
                 print("Verified production deployment:", active["id"], "source:", args.source_sha,
