@@ -96,6 +96,25 @@ class CandidatePolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(policy.PolicyError, "removed"):
             policy.check(self.repo, missing, prev, tree)
 
+    def test_exact_renderer_upgrade_does_not_expand_routine_authority(self):
+        (self.repo / "renderer.py").write_text("# next reviewed renderer\n")
+        candidate, tree = self.commit("reviewed code")
+        self.enterContext(patch.object(policy, "PREVIOUS_RENDERER", self.base))
+        self.enterContext(patch.object(policy, "RENDERER_COMMIT", candidate))
+        self.enterContext(patch.object(policy, "RENDERER_TREE", tree))
+        policy.check(self.repo, candidate, self.base, tree)
+        self.git("commit", "--allow-empty", "-qm", "different head same bytes")
+        alternate = self.git("rev-parse", "HEAD")
+        with self.assertRaisesRegex(policy.PolicyError, "Pinned renderer"):
+            policy.check(self.repo, alternate, self.base, tree)
+        self.write("withdrawals.json", [])
+        following, data_tree = self.commit("routine data")
+        policy.check(self.repo, following, candidate, data_tree)
+        (self.repo / "renderer.py").write_text("# unauthorized code\n")
+        changed, changed_tree = self.commit("different renderer")
+        with self.assertRaisesRegex(policy.PolicyError, "Pinned renderer"):
+            policy.check(self.repo, changed, following, changed_tree)
+
     def test_safe_inputs_and_public_prices(self):
         good = snapshot()
         for field, value in (("source_url", "https://biteinsight.com/checkout"),

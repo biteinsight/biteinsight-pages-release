@@ -14,7 +14,8 @@ from xml.etree import ElementTree
 
 ORIGIN = "https://menus.biteinsight.com"
 THAI = "https://biteinsight.com/restaurant/thai-and-i-bunnell-fl"
-BOOTSTRAP_TREE = "d9ee57c4a9abeec6070cc6bf9cf892812c98fe2d"
+BOOTSTRAP_TREE = "77384b241f7d57da139e940b3e32cddc18a774f7"
+ADSENSE_TAG = "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9299472388754222"
 FILE_LIMIT = 20_000
 BYTE_LIMIT = 25 * 1024 * 1024
 # These are the public top-level routes and assets in the reviewed standalone build.
@@ -60,9 +61,18 @@ class AdMarkup(HTMLParser):
         self.placements = []
         self.robots = []
         self.privacy_controls = 0
+        self.in_head = False
+        self.google_tags = 0
 
     def handle_starttag(self, tag, attributes):
         attrs = dict(attributes)
+        if tag == "head":
+            self.in_head = True
+        if tag == "script" and attrs.get("src") == ADSENSE_TAG:
+            require(self.in_head and len(attributes) == 3 and attrs == {
+                "src": ADSENSE_TAG, "async": None, "crossorigin": "anonymous",
+            }, "Invalid Google publisher tag")
+            self.google_tags += 1
         if "data-placement" in attrs:
             self.placements.append(attrs["data-placement"])
         if "data-privacy-settings" in attrs:
@@ -75,6 +85,10 @@ class AdMarkup(HTMLParser):
                     and attrs.get("data-ad-format") == "auto"
                     and attrs.get("data-full-width-responsive") == "true", "Unexpected manual unit")
             self.units += 1
+
+    def handle_endtag(self, tag):
+        if tag == "head":
+            self.in_head = False
 
 
 def check_output(source, output, menus, mode):
@@ -109,7 +123,8 @@ def check_output(source, output, menus, mode):
         for tag, link in page.links:
             url = urlsplit(link)
             if url.scheme or url.netloc:
-                require(tag not in {"script", "img", "iframe"}, "Unexpected third-party asset")
+                require(tag not in {"script", "img", "iframe"} or (tag == "script" and link == ADSENSE_TAG),
+                        "Unexpected third-party asset")
             elif link.startswith("#"):
                 require(unquote(url.fragment) in ids, "Missing menu navigation anchor")
             elif url.path:
@@ -139,7 +154,7 @@ def check_output(source, output, menus, mode):
             require(any("noindex" in item for item in ads.robots), "Missing noindex on 404")
         require(ads.placements == wanted and ads.units == len(wanted), "Unexpected placement count/order")
         require(page.links.count(("script", "/assets/menu-ads.js")) == bool(wanted)
-                and ads.privacy_controls == bool(wanted), "Advertising entrypoint or privacy control differs")
+                and ads.google_tags == bool(wanted) and ads.privacy_controls == bool(wanted), "Advertising entrypoint or privacy control differs")
         placements += ads.units
         eligible += bool(wanted)
     print(f"Validated {count} files, {len(menus)} menus, {dish_count} dishes, "

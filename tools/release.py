@@ -11,7 +11,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPO = "biteinsight/biteinsight-pages-release"
 PRIVATE_REMOTE = "https://github.com/biteinsight/biteinsight-astro.git"
-RENDERER_COMMIT = "15bd2dd03976e1c643694120a3f90ce2c7769635"
+RENDERER_COMMIT = "a3e950081f030e79e507652365e30c0a8ecb4fc8"
 OWNER_ID = 283505090
 TITLE = "Release menu data"
 SHA = r"[0-9a-f]{40}"
@@ -114,7 +114,10 @@ def stage_source(record, destination, token):
     fetch = ["-C", str(destination), "fetch", "--no-tags", "--no-recurse-submodules"]
     try:
         git("init", "--template=", str(destination))
-        git(*fetch, "--depth=1", PRIVATE_REMOTE, RENDERER_COMMIT)
+        # The first upgraded release needs its parent for the exact predecessor
+        # and ancestry checks. Routine data releases remain shallow at the renderer.
+        depth = "2" if record["source_sha"] == RENDERER_COMMIT else "1"
+        git(*fetch, "--depth=" + depth, PRIVATE_REMOTE, RENDERER_COMMIT)
         git("-C", str(destination), "update-ref", "refs/heads/renderer", RENDERER_COMMIT)
         git(*fetch, PRIVATE_REMOTE, record["source_sha"])
         git("-C", str(destination), "update-ref", "--no-deref", "HEAD", record["source_sha"])

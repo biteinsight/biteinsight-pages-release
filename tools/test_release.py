@@ -109,3 +109,8 @@ class ObjectFetchTests(unittest.TestCase):
             self.assertEqual(history, [candidate, previous, baseline])
             self.assertNotIn(legacy, history)
             self.assertNotIn("extraheader", (dest / ".git" / "config").read_text())
+            upgrade = Path(tmp) / "renderer-upgrade"
+            with patch.object(release, "PRIVATE_REMOTE", work.as_uri()), patch.object(release, "RENDERER_COMMIT", candidate):
+                release.stage_source({"source_sha":candidate, "previous_source_sha":previous}, upgrade, "fixture")
+            history = subprocess.check_output(["git","-C",upgrade,"rev-list","HEAD"],text=True).splitlines()
+            self.assertEqual(history, [candidate, previous])

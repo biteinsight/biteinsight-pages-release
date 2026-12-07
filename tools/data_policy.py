@@ -12,7 +12,9 @@ import sys
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
-RENDERER_TREE = "d9ee57c4a9abeec6070cc6bf9cf892812c98fe2d"
+PREVIOUS_RENDERER = "15bd2dd03976e1c643694120a3f90ce2c7769635"
+RENDERER_COMMIT = "a3e950081f030e79e507652365e30c0a8ecb4fc8"
+RENDERER_TREE = "77384b241f7d57da139e940b3e32cddc18a774f7"
 SHA = r"[0-9a-f]{40}"
 SLUG = r"[^\W_]+(?:-[^\W_]+)*"
 THAI = "thai-and-i-bunnell-fl"
@@ -264,6 +266,13 @@ def check(repo, candidate, previous, tree):
             and git(repo, "cat-file", "-t", previous).strip() == b"commit", "Source inputs must be commits")
     require(git(repo, "rev-parse", candidate + "^{tree}").decode().strip() == tree, "Candidate tree differs")
     git(repo, "merge-base", "--is-ancestor", previous, candidate)
+    # The separately authorized renderer upgrade is exactly one reviewed direct child.
+    # Its tree includes the unchanged historical catalog. All other releases use
+    # the normal immutable-renderer and append-only data checks below.
+    if previous == PREVIOUS_RENDERER and candidate == RENDERER_COMMIT:
+        require(tree == RENDERER_TREE and git(repo, "show", "-s", "--format=%P", candidate).decode().strip()
+                == previous, "Renderer upgrade differs from the pinned transition")
+        return
     fixed = files(repo, RENDERER_TREE)
     old = data_files(files(repo, previous), fixed)
     new = data_files(files(repo, candidate), fixed)
