@@ -11,7 +11,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPO = "biteinsight/biteinsight-pages-release"
 PRIVATE_REMOTE = "https://github.com/biteinsight/biteinsight-astro.git"
-RENDERER_COMMIT = "1c2313dfc5b937a9a7274d0659d3a937ad64cf9d"
+RENDERER_COMMIT = "1b6dd1cee2352e9e65950d277a6414de316bf074"
 OWNER_ID = 283505090
 TITLE = "Release menu data"
 SHA = r"[0-9a-f]{40}"
