@@ -12,9 +12,9 @@ import sys
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
-PREVIOUS_RENDERER = "fa712c4748afa8ee6e173368814e460abf90a427"
-RENDERER_COMMIT = "1d3e365398e0415e9df70978d43b576102d50b09"
-RENDERER_TREE = "1f84acd4bf829e92211770b0c104abf32ea547e1"
+PREVIOUS_RENDERER = "1d3e365398e0415e9df70978d43b576102d50b09"
+RENDERER_COMMIT = "a5a9d3724e84190299e1aea79b1661e9e569c64a"
+RENDERER_TREE = "69a325d83a88c06726b9eb013f7467b1341ba53c"
 SHA = r"[0-9a-f]{40}"
 SLUG = r"[^\W_]+(?:-[^\W_]+)*"
 DATA_PATH = re.compile(r"(published-menus|menu-updates|withdrawal-records)/(" + SLUG + r")\.json")
