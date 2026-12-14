@@ -142,6 +142,94 @@ class CandidatePolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(policy.PolicyError, "Duplicate JSON key"):
             policy.parse(b'{"status":"listed","status":"listed"}')
 
+    def test_renderer_repin_keeps_existing_data_editable_and_validated(self):
+        previous = self.addition()
+        correction = snapshot("historical-menu")
+        self.write("menu-updates/historical-menu.json", correction)
+        previous, _ = self.commit("existing correction")
+        (self.repo / "renderer.py").write_text("# next reviewed renderer\n")
+        baseline, baseline_tree = self.commit("reviewed renderer with live menu data")
+        self.enterContext(patch.object(policy, "PREVIOUS_RENDERER", previous))
+        self.enterContext(patch.object(policy, "RENDERER_COMMIT", baseline))
+        self.enterContext(patch.object(policy, "RENDERER_TREE", baseline_tree))
+        policy.check(self.repo, baseline, previous, baseline_tree)
+
+        updated = snapshot()
+        updated["sections"][0]["items"][0].update(display_price="$12.25", price_minor=1225)
+        self.write("published-menus/sample-menu.json", updated)
+        correction["sections"][0]["items"][0]["description"] = "Source wording"
+        self.write("menu-updates/historical-menu.json", correction)
+        added = snapshot("another-menu")
+        added["restaurant"]["id"] = "fixture-2"
+        self.write("published-menus/another-menu.json", added)
+        candidate, tree = self.commit("routine update after renderer transition")
+        policy.check(self.repo, candidate, baseline, tree)
+
+        updated["sections"][0]["items"][0]["price_minor"] = 5
+        self.write("published-menus/sample-menu.json", updated)
+        invalid, invalid_tree = self.commit("invalid data still rejected")
+        with self.assertRaisesRegex(policy.PolicyError, "prices differ"):
+            policy.check(self.repo, invalid, candidate, invalid_tree)
+        self.git("checkout", "-q", "--detach", candidate)
+        (self.repo / "published-menus/sample-menu.json").unlink()
+        deleted, deleted_tree = self.commit("old baseline menu removed")
+        with self.assertRaisesRegex(policy.PolicyError, "removed"):
+            policy.check(self.repo, deleted, candidate, deleted_tree)
+
+    def test_renderer_repin_preserves_withdrawals_and_immutable_receipts(self):
+        previous = self.addition()
+        self.write("withdrawals.json", ["sample-menu"])
+        receipt = dict(slug="sample-menu", reference="original-evidence",
+                       received_at="2020-03-05T15:00:00Z")
+        self.write("withdrawal-records/sample-menu.json", receipt)
+        previous, tree = self.commit("withdraw before renderer transition")
+        policy.check(self.repo, previous, self.base, tree)
+        (self.repo / "renderer.py").write_text("# next reviewed renderer\n")
+        baseline, baseline_tree = self.commit("reviewed renderer with withdrawal history")
+        self.enterContext(patch.object(policy, "PREVIOUS_RENDERER", previous))
+        self.enterContext(patch.object(policy, "RENDERER_COMMIT", baseline))
+        self.enterContext(patch.object(policy, "RENDERER_TREE", baseline_tree))
+        policy.check(self.repo, baseline, previous, baseline_tree)
+
+        self.write("withdrawals.json", [])
+        reversed_commit, reversed_tree = self.commit("reverse baseline withdrawal")
+        with self.assertRaisesRegex(policy.PolicyError, "Withdrawal reversed"):
+            policy.check(self.repo, reversed_commit, baseline, reversed_tree)
+        self.git("checkout", "-q", "--detach", baseline)
+        self.write("withdrawal-records/sample-menu.json", {**receipt, "reference": "replacement"})
+        altered, altered_tree = self.commit("replace baseline evidence")
+        with self.assertRaisesRegex(policy.PolicyError, "evidence changed"):
+            policy.check(self.repo, altered, baseline, altered_tree)
+        self.git("checkout", "-q", "--detach", baseline)
+        self.write("withdrawals.json", ["sample-menu", "another-menu"])
+        self.write("withdrawal-records/another-menu.json", {**receipt, "slug": "another-menu"})
+        added, added_tree = self.commit("append withdrawal after renderer transition")
+        policy.check(self.repo, added, baseline, added_tree)
+
+    def test_renderer_repin_does_not_unlock_code_or_unapproved_paths(self):
+        previous = self.addition()
+        history = self.repo / "upstream"
+        history.mkdir()
+        (history / "archive.jsonl").write_text("reviewed historical evidence\n")
+        (self.repo / "renderer.py").write_text("# next reviewed renderer\n")
+        baseline, baseline_tree = self.commit("reviewed renderer with source archive")
+        self.enterContext(patch.object(policy, "PREVIOUS_RENDERER", previous))
+        self.enterContext(patch.object(policy, "RENDERER_COMMIT", baseline))
+        self.enterContext(patch.object(policy, "RENDERER_TREE", baseline_tree))
+        policy.check(self.repo, baseline, previous, baseline_tree)
+
+        for path in ("renderer.py", "upstream/archive.jsonl"):
+            self.git("checkout", "-q", "--detach", baseline)
+            (self.repo / path).write_text("unauthorized change\n")
+            changed, tree = self.commit("change protected file")
+            with self.subTest(path=path), self.assertRaisesRegex(policy.PolicyError, "Pinned renderer"):
+                policy.check(self.repo, changed, baseline, tree)
+        self.git("checkout", "-q", "--detach", baseline)
+        (self.repo / "published-menus/worker.js").write_text("unauthorized executable\n")
+        changed, tree = self.commit("add non-data path")
+        with self.assertRaisesRegex(policy.PolicyError, "outside the approved data paths"):
+            policy.check(self.repo, changed, baseline, tree)
+
     def test_historical_correction_and_reserved_bubble_id(self):
         registry = self.repo / "upstream/data"
         registry.mkdir(parents=True)

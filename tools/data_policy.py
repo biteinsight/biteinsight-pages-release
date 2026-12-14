@@ -12,11 +12,12 @@ import sys
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
-PREVIOUS_RENDERER = "a3e950081f030e79e507652365e30c0a8ecb4fc8"
-RENDERER_COMMIT = "1c2313dfc5b937a9a7274d0659d3a937ad64cf9d"
-RENDERER_TREE = "cd352b0bbe8bb8bae4460ca5588775e5fab74a45"
+PREVIOUS_RENDERER = "74133245942fb268418f47398ee663bb0075f256"
+RENDERER_COMMIT = "1b6dd1cee2352e9e65950d277a6414de316bf074"
+RENDERER_TREE = "6a3217946a4cdc8237b1bef0fa9a0f4f77571617"
 SHA = r"[0-9a-f]{40}"
 SLUG = r"[^\W_]+(?:-[^\W_]+)*"
+DATA_PATH = re.compile(r"(published-menus|menu-updates|withdrawal-records)/(" + SLUG + r")\.json")
 THAI = "thai-and-i-bunnell-fl"
 MAX_RECORD = 25 * 1024 * 1024
 
@@ -245,6 +246,12 @@ def files(repo, ref):
     return entries
 
 
+def renderer_files(layout):
+    """Keep approved data mutable when a new renderer tree includes live menus."""
+    return {path: entry for path, entry in layout.items()
+            if path != "withdrawals.json" and DATA_PATH.fullmatch(path) is None}
+
+
 def data_files(layout, fixed):
     require(all(layout.get(k) == v for k, v in fixed.items()), "Pinned renderer or historical source changed")
     result = {}
@@ -252,7 +259,7 @@ def data_files(layout, fixed):
         mode, oid, length = layout[path]
         require(mode == b"100644" and length <= MAX_RECORD, "Invalid data file mode or size")
         if path != "withdrawals.json":
-            match = re.fullmatch(r"(published-menus|menu-updates|withdrawal-records)/(" + SLUG + r")\.json", path)
+            match = DATA_PATH.fullmatch(path)
             require(match is not None, "Source contains a file outside the approved data paths")
             slug(match[2])
         result[path] = oid
@@ -273,7 +280,7 @@ def check(repo, candidate, previous, tree):
         require(tree == RENDERER_TREE and git(repo, "show", "-s", "--format=%P", candidate).decode().strip()
                 == previous, "Renderer upgrade differs from the pinned transition")
         return
-    fixed = files(repo, RENDERER_TREE)
+    fixed = renderer_files(files(repo, RENDERER_TREE))
     old = data_files(files(repo, previous), fixed)
     new = data_files(files(repo, candidate), fixed)
     require(old.keys() <= new.keys(), "An existing menu or withdrawal record was removed")
