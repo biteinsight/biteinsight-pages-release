@@ -124,7 +124,7 @@ class PagesBoundaryTests(unittest.TestCase):
         pages.active.return_value = ("main", deployment)
         self.enterContext(patch.object(publish, "freeze", return_value=({}, self.digest, [])))
         self.enterContext(patch.object(publish, "publication_routes", return_value=(publish.MenuProbe("menu", "/restaurant/test/", "/restaurant/test/", 200), [])))
-        verify = self.enterContext(patch.object(publish, "verify_public"))
+        verify = self.enterContext(patch.object(publish, "verify_deployment"))
         upload = self.enterContext(patch.object(publish.subprocess, "run"))
         return pages, verify, upload
 
@@ -167,6 +167,82 @@ class PagesBoundaryTests(unittest.TestCase):
         publish.publish(args)
         upload.assert_called_once()
         verify.assert_called_once()
+
+    def target_fixture(self):
+        target = {"id": self.other_id, "deployment_trigger": {"metadata": {
+            "commit_hash": self.source_sha, "commit_message": self.receipt}}}
+        pages = Mock()
+        pages.active.return_value = ("main", target)
+        verify = lambda: publish.verify_deployment(
+            pages, "main", target, self.source_sha, self.receipt, Path("unused"), {},
+            None, "live", [], False)
+        return pages, target, verify
+
+    def test_immutable_receipt_verified_first_and_public_reads_converge(self):
+        pages, _, verify = self.target_fixture()
+        events = []
+        def content(*args, **kwargs):
+            events.append(kwargs)
+        def public(*args):
+            events.append("ordinary")
+            if events.count("ordinary") == 1:
+                raise publish.ContentNotReady("stale ordinary response")
+        with patch.object(publish, "verify_content", side_effect=content), patch.object(
+                publish, "verify_public", side_effect=public), patch.object(publish.time, "sleep") as wait:
+            verify()
+        self.assertEqual(events[0], {"origin": f"https://{self.other_id[:8]}.{publish.PROJECT}.pages.dev"})
+        self.assertIn(self.other_id, events[1]["cache_key"])
+        self.assertEqual(events[2], "ordinary")
+        self.assertNotEqual(events[1]["cache_key"], events[3]["cache_key"])
+        self.assertEqual(events[4], "ordinary")
+        wait.assert_called_once()
+        self.assertGreaterEqual(pages.active.call_count, 6)
+
+    def test_immutable_content_must_match_before_public_polling(self):
+        _, _, verify = self.target_fixture()
+        with patch.object(publish, "verify_content", side_effect=publish.ContentNotReady("wrong immutable bytes")) as content, patch.object(
+                publish, "verify_public") as public, patch.object(publish.time, "sleep") as wait:
+            with self.assertRaisesRegex(publish.Stop, "wrong immutable"):
+                verify()
+        content.assert_called_once()
+        public.assert_not_called()
+        wait.assert_not_called()
+
+    def test_public_nonconvergence_is_bounded_and_never_accepted(self):
+        _, _, verify = self.target_fixture()
+        with patch.object(publish, "PROPAGATION_ATTEMPTS", 3), patch.object(
+                publish, "verify_content"), patch.object(publish, "verify_public", side_effect=
+                publish.ContentNotReady("stale bytes")) as public, patch.object(publish.time, "sleep") as wait:
+            with self.assertRaisesRegex(publish.Stop, "did not converge"):
+                verify()
+        self.assertEqual(public.call_count, 3)
+        self.assertEqual(wait.call_count, 2)
+
+    def test_privacy_failure_is_not_a_propagation_retry(self):
+        _, _, verify = self.target_fixture()
+        with patch.object(publish, "verify_content"), patch.object(publish, "verify_public", side_effect=
+                publish.Stop("privacy mismatch")) as public, patch.object(publish.time, "sleep") as wait:
+            with self.assertRaisesRegex(publish.Stop, "privacy mismatch"):
+                verify()
+        public.assert_called_once()
+        wait.assert_not_called()
+
+    def test_changed_uuid_or_receipt_stops_during_propagation(self):
+        for changed in ("uuid", "receipt", "branch"):
+            with self.subTest(changed=changed):
+                pages, target, verify = self.target_fixture()
+                different = {**target, "id": self.expected_id} if changed == "uuid" else target
+                if changed == "receipt":
+                    different = {**target, "deployment_trigger": {"metadata": {
+                        "commit_hash": self.source_sha, "commit_message": self.old_receipt}}}
+                pages.active.side_effect = [("main", target)] * 3 + [
+                    ("other" if changed == "branch" else "main", different)]
+                with patch.object(publish, "verify_content"), patch.object(publish, "verify_public", side_effect=
+                        publish.ContentNotReady("stale bytes")) as public, patch.object(publish.time, "sleep") as wait:
+                    with self.assertRaisesRegex(publish.Stop, "Production changed"):
+                        verify()
+                public.assert_called_once()
+                wait.assert_not_called()
 
     def test_previous_source_checked_even_when_target_is_already_active(self):
         _, verify, upload = self.production_fixture(self.expected_id, self.receipt)
@@ -283,6 +359,24 @@ class PagesBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(publish.Stop, "differs"):
                 publish.verify_public(site, files, None, "live", removed, False)
 
+    def test_cache_bypass_preserves_exact_status_hash_and_no_credentials(self):
+        keys = ("index.html", "sitemap.xml", "ads.txt", "404.html")
+        files = {key: hashlib.sha256(key.encode()).hexdigest() for key in keys}
+        site = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for key in keys:
+            (site / key).write_bytes(key.encode())
+        routes = {"/": "index.html", "/sitemap.xml": "sitemap.xml", "/ads.txt": "ads.txt",
+                  "/biteinsight-release-check-missing": "404.html", "/restaurant/gone/": "404.html"}
+        def reply(url, *, headers, status):
+            route, query = url.removeprefix(publish.ORIGIN).split("?", 1)
+            self.assertEqual(query, "biteinsight-release-check=fixture")
+            self.assertEqual(headers, {"Cache-Control": "no-cache", "Pragma": "no-cache"})
+            self.assertEqual(status, 404 if routes[route] == "404.html" else 200)
+            return {}, routes[route].encode()
+        with patch.object(publish, "read", side_effect=reply) as read:
+            publish.verify_content(site, files, None, ["/restaurant/gone/"], cache_key="fixture")
+        self.assertEqual(read.call_count, 5)
+
     def test_mismatch_reports_evidence_without_logging_response_data(self):
         expected = b"12345"
         inserted = b"confidential-value /cdn-cgi/challenge-platform/"
@@ -329,3 +423,4 @@ class PagesBoundaryTests(unittest.TestCase):
             source.mkdir()
             (source/"_worker.js").write_text("")
             with self.assertRaises(publish.Stop): publish.freeze(source, root/"upload", "ad-free")
+
