@@ -24,10 +24,17 @@ SHA = r"[0-9a-f]{40}"
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 INITIAL_SOURCE = "15bd2dd03976e1c643694120a3f90ce2c7769635"
 RECEIPT_PREFIX = "BiteInsight static "
+PROPAGATION_ATTEMPTS = 10
+PROPAGATION_INTERVAL_SECONDS = 6
+PROPAGATION_TIMEOUT_SECONDS = 60
 
 
 class Stop(Exception):
     pass
+
+
+class ContentNotReady(Stop):
+    """A document read or exact byte comparison has not yet succeeded."""
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -38,7 +45,9 @@ class NoRedirect(HTTPRedirectHandler):
 def read(url, *, headers=None, status=200, limit=MAX_FILE):
     """Never forward credentials, follow redirects, or print provider error bodies."""
     req = Request(url, headers={"Accept-Encoding": "identity", **(headers or {})})
-    if url.startswith(ORIGIN + "/"):
+    public_request = (url.startswith(ORIGIN + "/") or bool(re.match(
+        r"^https://[0-9a-f]{8}\." + re.escape(PROJECT) + r"\.pages\.dev/", url)))
+    if public_request:
         req.add_header("User-Agent", "BiteInsight-Release-Check/1.0 (+https://menus.biteinsight.com/)")
     try:
         try:
@@ -48,9 +57,9 @@ def read(url, *, headers=None, status=200, limit=MAX_FILE):
         with response:
             if response.status != status:
                 # Only fixed operation names are safe in this public workflow log.
-                if url == ORIGIN + "/sitemap.xml":
+                if public_request and url.split("?", 1)[0].endswith("/sitemap.xml"):
                     operation = "Public sitemap"
-                elif url.startswith(ORIGIN + "/"):
+                elif public_request:
                     operation = "Public website"
                 elif "/deployments?" in url:
                     operation = "Pages deployment history"
@@ -287,18 +296,78 @@ def describe_mismatch(key, expected, received, headers):
             f"single insertion {insertion}, encoding {encoding}, markers {','.join(markers) or 'none'}")
 
 
-def verify_public(site, files, probe, stage, removed, has_ads):
+def verify_content(site, files, probe, removed, *, origin=ORIGIN, cache_key=None):
+    """Compare the exact reviewed documents; never execute page scripts."""
     checks = [("index.html", "/", 200), ("sitemap.xml", "/sitemap.xml", 200),
               ("ads.txt", "/ads.txt", 200), ("404.html", "/biteinsight-release-check-missing", 404)]
     if probe:
         checks.append((probe.file, probe.path, 200))
     checks.extend(("404.html", route, 404) for route in removed)
     for key, route, status in checks:
-        headers, body = read(ORIGIN + route, status=status)
+        url = origin + route
+        try:
+            if cache_key is None:
+                headers, body = read(url, status=status)
+            else:
+                headers, body = read(url + "?biteinsight-release-check=" + quote(cache_key, safe=""),
+                                     headers={"Cache-Control": "no-cache", "Pragma": "no-cache"}, status=status)
+        except Stop as error:
+            raise ContentNotReady(str(error)) from error
         if hashlib.sha256(body).hexdigest() != files[key]:
-            raise Stop(describe_mismatch(key, (site / key).read_bytes(), body, headers))
+            raise ContentNotReady(describe_mismatch(key, (site / key).read_bytes(), body, headers))
+
+
+def verify_public(site, files, probe, stage, removed, has_ads):
+    verify_content(site, files, probe, removed)
     if has_ads:
         policy_check(ORIGIN + probe.path, stage, after_upload=True)
+
+
+def verify_deployment(pages, branch, target, source_sha, message, site, files,
+                      probe, stage, removed, has_ads):
+    """Bind verification to one provider UUID and wait only for public content propagation."""
+    target_id = target["id"]
+    if not re.fullmatch(UUID, target_id):
+        raise Stop("Invalid target deployment identity")
+
+    def check_active():
+        active_branch, active = pages.active()
+        info = metadata(active)
+        if (active_branch != branch or active["id"] != target_id
+                or info.get("commit_hash") != source_sha or info.get("commit_message") != message):
+            raise Stop("Production changed during post-deploy verification")
+
+    # The provider's exact production UUID and source/bundle receipt identify
+    # the one upload. Derive only its fixed-project immutable Pages hostname;
+    # never follow a provider-supplied URL or transfer provider credentials.
+    check_active()
+    print("Target production deployment observed:", target_id, "source:", source_sha,
+          "content:", message.removeprefix(RECEIPT_PREFIX), flush=True)
+    immutable_origin = f"https://{target_id[:8]}.{PROJECT}.pages.dev"
+    verify_content(site, files, probe, removed, origin=immutable_origin)
+    check_active()
+
+    # The immutable deployment has passed. A cache-busted production request
+    # and the original query-free public checks must BOTH converge. Retry only
+    # document reads/byte mismatches, not provider identity or privacy failures.
+    nonce = time.time_ns()
+    deadline = time.monotonic() + PROPAGATION_TIMEOUT_SECONDS
+    for attempt in range(PROPAGATION_ATTEMPTS):
+        check_active()
+        try:
+            verify_content(site, files, probe, removed,
+                           cache_key=f"{target_id}-{nonce}-{attempt}")
+            verify_public(site, files, probe, stage, removed, has_ads)
+        except ContentNotReady as error:
+            check_active()
+            remaining = deadline - time.monotonic()
+            if attempt + 1 == PROPAGATION_ATTEMPTS or remaining <= PROPAGATION_INTERVAL_SECONDS:
+                raise Stop(f"Production content did not converge; reconcile without upload: {error}") from error
+            print("Production content pending; waiting for the exact reviewed bytes.", flush=True)
+            time.sleep(PROPAGATION_INTERVAL_SECONDS)
+        else:
+            check_active()
+            return
 
 
 def publish(args):
@@ -328,9 +397,8 @@ def publish(args):
         if eligible:
             policy_check(ORIGIN + probe.preflight_path, args.ad_stage, status=probe.preflight_status)
         if is_target(previous):
-            verify_public(site, files, probe, args.ad_stage, removed, bool(eligible))
-            if pages.active()[1]["id"] != previous["id"]:
-                raise Stop("Production changed while verifying active content")
+            verify_deployment(pages, branch, previous, args.source_sha, message, site, files,
+                              probe, args.ad_stage, removed, bool(eligible))
             print("Verified already-active deployment", previous["id"], "source:", args.source_sha)
             return
         if not args.verify_only and os.environ.get("GITHUB_RUN_ATTEMPT", "1") != "1":
@@ -369,11 +437,14 @@ def publish(args):
         except subprocess.TimeoutExpired:
             print("Wrangler timed out. Reconciling by read only.", flush=True)
         for attempt in range(10):
-            _, active = pages.active()
+            active_branch, active = pages.active()
+            if active_branch != branch:
+                raise Stop("Production branch changed during post-deploy verification")
             if is_target(active):
-                verify_public(site, files, probe, args.ad_stage, removed, bool(eligible))
-                if pages.active()[1]["id"] != active["id"]:
-                    raise Stop("Production changed during post-deploy verification")
+                if active["id"] == previous["id"]:
+                    raise Stop("Unexpected target deployment identity; reconcile before continuing")
+                verify_deployment(pages, branch, active, args.source_sha, message, site, files,
+                                  probe, args.ad_stage, removed, bool(eligible))
                 print("Verified production deployment:", active["id"], "source:", args.source_sha,
                       "content:", digest, flush=True)
                 return
@@ -398,3 +469,4 @@ if __name__ == "__main__":
     except (Stop, OSError, ValueError, KeyError, TypeError, ElementTree.ParseError) as error:
         # Provider payloads can include environment fields; log only explicit safe messages.
         sys.exit(str(error) if isinstance(error, Stop) else "Deployment check failed; reconcile using provider records")
+
