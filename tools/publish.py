@@ -30,6 +30,13 @@ class Stop(Exception):
     pass
 
 
+class PublicContentMismatch(Stop):
+    """An exact-byte mismatch; never a successful verification."""
+    def __init__(self, key, message):
+        super().__init__(message)
+        self.key = key
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -296,9 +303,45 @@ def verify_public(site, files, probe, stage, removed, has_ads):
     for key, route, status in checks:
         headers, body = read(ORIGIN + route, status=status)
         if hashlib.sha256(body).hexdigest() != files[key]:
-            raise Stop(describe_mismatch(key, (site / key).read_bytes(), body, headers))
+            raise PublicContentMismatch(key, describe_mismatch(key, (site / key).read_bytes(), body, headers))
     if has_ads:
         policy_check(ORIGIN + probe.path, stage, after_upload=True)
+
+
+def verify_propagated_target(pages, branch, active, source_sha, digest, site, files,
+                             probe, stage, removed, has_ads):
+    """Wait briefly for canonical directory/sitemap bytes, never retry an upload.
+
+    Provider success can precede propagation of canonical HTML/XML. Only these
+    two exact-byte mismatches get bounded read retries. A privacy, HTTP, removed
+    route, other content or provider identity failure remains fail-closed.
+    """
+    delays = (6, 12, 24, 48)
+    deployment_id = active["id"]
+    receipt = RECEIPT_PREFIX + digest
+
+    def ensure_same_target():
+        current_branch, current = pages.active()
+        info = metadata(current)
+        if (current_branch != branch or current["id"] != deployment_id
+                or info.get("commit_hash") != source_sha or info.get("commit_message") != receipt):
+            raise Stop("Production changed during post-deploy verification")
+
+    for attempt in range(len(delays) + 1):
+        try:
+            verify_public(site, files, probe, stage, removed, has_ads)
+        except PublicContentMismatch as error:
+            if error.key not in {"index.html", "sitemap.xml"} or attempt == len(delays):
+                raise
+            # The mismatch diagnostic contains only fixed labels and hashes.
+            print(str(error), flush=True)
+            ensure_same_target()
+            print("Canonical directory/sitemap not yet exact; retrying read-only verification", flush=True)
+            time.sleep(delays[attempt])
+            ensure_same_target()
+        else:
+            ensure_same_target()
+            return
 
 
 def publish(args):
@@ -371,9 +414,8 @@ def publish(args):
         for attempt in range(10):
             _, active = pages.active()
             if is_target(active):
-                verify_public(site, files, probe, args.ad_stage, removed, bool(eligible))
-                if pages.active()[1]["id"] != active["id"]:
-                    raise Stop("Production changed during post-deploy verification")
+                verify_propagated_target(pages, branch, active, args.source_sha, digest, site, files,
+                                         probe, args.ad_stage, removed, bool(eligible))
                 print("Verified production deployment:", active["id"], "source:", args.source_sha,
                       "content:", digest, flush=True)
                 return

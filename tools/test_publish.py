@@ -329,3 +329,70 @@ class PagesBoundaryTests(unittest.TestCase):
             source.mkdir()
             (source/"_worker.js").write_text("")
             with self.assertRaises(publish.Stop): publish.freeze(source, root/"upload", "ad-free")
+
+    def propagation_fixture(self):
+        pages, verify, upload = self.production_fixture(self.expected_id, self.old_receipt)
+        args = self.arguments(self.expected_id)
+        args.previous_source_sha = "b" * 40
+        branch, old = pages.active.return_value
+        old["deployment_trigger"]["metadata"]["commit_hash"] = args.previous_source_sha
+        target = {"id": self.other_id, "deployment_trigger": {"metadata": {
+            "commit_hash": self.source_sha, "commit_message": self.receipt}}}
+        pages.get.return_value = []
+        upload.return_value.returncode = 0
+        return pages, verify, upload, args, branch, old, target
+
+    def test_stale_directory_then_exact_retries_reads_not_upload(self):
+        pages, verify, upload, args, branch, old, new = self.propagation_fixture()
+        pages.active.side_effect = [(branch, old), (branch, old)] + [(branch, new)] * 4
+        verify.side_effect = [publish.PublicContentMismatch("index.html", "stale index"), None]
+        with patch.object(publish.time, "sleep") as sleep:
+            publish.publish(args)
+        upload.assert_called_once()
+        self.assertEqual(verify.call_count, 2)
+        sleep.assert_called_once_with(6)
+
+    def test_stale_sitemap_has_bounded_retries_and_fails_closed(self):
+        pages, verify, upload, args, branch, old, new = self.propagation_fixture()
+        pages.active.side_effect = [(branch, old), (branch, old)] + [(branch, new)] * 9
+        verify.side_effect = publish.PublicContentMismatch("sitemap.xml", "stale sitemap")
+        with patch.object(publish.time, "sleep") as sleep, self.assertRaisesRegex(publish.Stop, "stale sitemap"):
+            publish.publish(args)
+        upload.assert_called_once()
+        self.assertEqual(verify.call_count, 5)
+        self.assertEqual(sleep.call_args_list, [call(6), call(12), call(24), call(48)])
+
+    def test_propagation_rejects_changed_canonical_identity(self):
+        for change in ("id", "branch", "digest"):
+            with self.subTest(change=change):
+                pages, verify, upload, args, branch, old, new = self.propagation_fixture()
+                changed = {**new}
+                changed_branch = branch
+                if change == "id":
+                    changed["id"] = self.expected_id
+                elif change == "branch":
+                    changed_branch = "other"
+                else:
+                    changed["deployment_trigger"] = {"metadata": {
+                        "commit_hash": self.source_sha, "commit_message": self.old_receipt}}
+                pages.active.side_effect = [(branch, old), (branch, old), (branch, new), (changed_branch, changed)]
+                verify.side_effect = publish.PublicContentMismatch("index.html", "stale index")
+                with patch.object(publish.time, "sleep") as sleep, self.assertRaisesRegex(publish.Stop, "Production changed"):
+                    publish.publish(args)
+                verify.assert_called_once()
+                upload.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_privacy_http_and_non_directory_failures_never_retry(self):
+        for failure in (publish.Stop("privacy check failed"), publish.Stop("HTTP 403"),
+                        publish.PublicContentMismatch("404.html", "withdrawal"),
+                        publish.PublicContentMismatch("restaurant/example/index.html", "menu differs")):
+            with self.subTest(failure=str(failure)):
+                pages, verify, upload, args, branch, old, new = self.propagation_fixture()
+                pages.active.side_effect = [(branch, old), (branch, old), (branch, new)]
+                verify.side_effect = failure
+                with patch.object(publish.time, "sleep") as sleep, self.assertRaises(publish.Stop):
+                    publish.publish(args)
+                upload.assert_called_once()
+                verify.assert_called_once()
+                sleep.assert_not_called()
